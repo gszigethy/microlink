@@ -84,6 +84,11 @@ extern "C" {
 #define ML_PEER_UPDATE_QUEUE_DEPTH 400
 
 /* Protocol limits */
+/* Without sdkconfig (static analysis) the peer table would have no size: use the
+ * Kconfig default, as wireguard-platform.h and ml_config_override.h do. */
+#ifndef CONFIG_ML_MAX_PEERS
+#define CONFIG_ML_MAX_PEERS     16
+#endif
 #define ML_MAX_PEERS            CONFIG_ML_MAX_PEERS
 #define ML_MAX_ENDPOINTS        8
 #define ML_MAX_PACKET_SIZE      1500
