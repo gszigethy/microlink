@@ -285,6 +285,14 @@ typedef struct {
         ML_PEER_ADD,
         ML_PEER_REMOVE,
         ML_PEER_UPDATE_ENDPOINT,
+        /* Bracket the peers of one MapResponse (Peers / PeersChanged and the
+         * PeersRemoved / PeersChangedPatch that follow). No peer data. */
+        ML_PEER_LIST_BEGIN,
+        ML_PEER_LIST_END,
+        /* A full netmap is in the table without a list of its own: an empty
+         * tailnet ("Node" but no "Peers"), or the retry of a count whose
+         * ML_PEER_LIST_END could not be queued. Never sweeps parked peers. */
+        ML_PEER_NETMAP_EMPTY,
     } action;
     uint32_t vpn_ip;
     uint8_t public_key[32];
@@ -313,6 +321,16 @@ typedef struct {
      * peer slot. has_node_id distinguishes "not parsed" from "parsed as 0". */
     bool has_node_id;
     uint64_t node_id;
+    /* ML_PEER_LIST_BEGIN: the list is a full "Peers" list, so a peer missing
+     * from it has left the tailnet. ML_PEER_LIST_END: the same, and every
+     * listed peer was queued; only then may wg_mgr drop unlisted records. */
+    bool authoritative;
+    /* Which MapResponse's peer list this entry belongs to: set by coord on
+     * ML_PEER_LIST_BEGIN / END and on the list's own ADDs and sweep
+     * removals; 0 on everything else (PeersRemoved, patches, markers of
+     * responses without a list). wg_mgr's end-of-list timer is restarted
+     * only by the open list's own entries. */
+    uint32_t list_seq;
 } ml_peer_update_t;
 
 /* ============================================================================
@@ -394,6 +412,11 @@ typedef struct {
      * signal the official Tailscale UI uses). Defaults to true on peer
      * insertion until the first MapResponse field clears it. */
     bool online;
+
+    /* Listed in a netmap during this run. false for a peer restored from the
+     * NVS cache until the control plane lists it: such a peer is the second
+     * choice for eviction when the table is full (evict_offline_peer). */
+    bool netmap_confirmed;
 
     /* Tailscale NodeID — primary key for PeersChangedPatch deltas, which
      * normally carry only NodeID (Key is only sent on key rotation). 0 means
@@ -583,6 +606,12 @@ struct microlink_s {
     /* Peers (owned exclusively by wg_mgr task) */
     ml_peer_t peers[ML_MAX_PEERS];
     int peer_count;
+    /* Full netmaps applied to the peer table (microlink_netmaps_applied()).
+     * Written by wg_mgr only. */
+    volatile uint32_t netmaps_applied;
+    /* coord: the count marker of an applied netmap could not be queued; it
+     * is sent with the next MapResponse. */
+    bool netmap_count_pending;
 
     /* STUN results (written by coord, read by coord only) */
     uint32_t stun_public_ip;
@@ -626,6 +655,7 @@ struct microlink_s {
     uint32_t netcheck_map_fp;
     uint64_t netcheck_done_ms;
     uint16_t netcheck_best;
+    bool netcheck_home_picked;     /* netcheck override has chosen the home region in this run (the first pick is not sticky) */
 
     /* ml_get_time_ms() value when state transitioned to CONNECTED. 0 means
      * not currently connected. Used for the GUI tailnet uptime row. */
@@ -786,6 +816,25 @@ esp_err_t ml_stun_send_probe_ipv6(microlink_t *ml, const uint8_t *server_ip6, ui
  * a STUN binding request in parallel, measures RTT, returns the
  * region_id with the lowest RTT. Returns 0 if nothing responded. */
 uint16_t ml_netcheck_pick_best_derp(microlink_t *ml);
+
+/* Whether a region may be the home region: not marked Avoid by the control
+ * plane and with at least one node that relays (not STUN-only). */
+bool ml_netcheck_region_can_be_home(const ml_derp_region_t *r);
+
+/* Whether the home region in use stays although another region measured
+ * faster. The reference client's rule (tailscale net/netcheck,
+ * addReportHistoryAndSetPreferredDERP): a region that still answers - a STUN
+ * reply (cur_rtt_ms > 0) or a live relay connection - is kept unless the
+ * fastest one is at least min_gain_ms AND a third faster. A home-region change
+ * is a relay reconnect plus an announcement every peer has to pick up, so two
+ * regions a few ms apart must not trade places with every measurement. */
+static inline bool ml_netcheck_keep_current(uint16_t cur_rtt_ms, uint16_t best_rtt_ms,
+                                            bool cur_reachable, uint32_t min_gain_ms) {
+    if (!cur_reachable) return false;
+    if ((int64_t)cur_rtt_ms - (int64_t)best_rtt_ms < (int64_t)min_gain_ms) return true;
+    if ((uint32_t)best_rtt_ms * 3 > (uint32_t)cur_rtt_ms * 2) return true;
+    return false;
+}
 bool ml_stun_parse_response(const uint8_t *data, size_t len,
                              uint32_t *out_ip, uint16_t *out_port);
 bool ml_stun_parse_response_ipv6(const uint8_t *data, size_t len,
@@ -824,6 +873,10 @@ esp_err_t ml_peer_nvs_init(void);
 void ml_peer_nvs_deinit(void);
 esp_err_t ml_peer_nvs_save(const ml_peer_t *peer);
 int ml_peer_nvs_load_all(ml_peer_t *peers, int max_peers);
+
+/* Parked peer list (ml_wg_mgr.c), for microlink_get_parked_peer_*(). */
+int  ml_wg_mgr_parked_slots(void);
+bool ml_wg_mgr_parked_get(int index, microlink_parked_peer_info_t *out);
 esp_err_t ml_peer_nvs_remove(const uint8_t public_key[32]);
 esp_err_t ml_peer_nvs_clear(void);
 

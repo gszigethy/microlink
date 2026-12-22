@@ -190,6 +190,18 @@ microlink_t *microlink_init(const microlink_config_t *config) {
     ml->derp_region_default = ml->config.preferred_derp_region
                               ? ml->config.preferred_derp_region
                               : ML_DERP_REGION;
+    /* A configured region is the home region from the start. Left at 0 the
+     * first netmap filled it in - with the control plane's echo of the
+     * PreferredDERP an earlier boot had sent (Node.HomeDERP), or with the
+     * built-in ML_DERP_REGION when there was no echo - so a configured region
+     * never took effect: the "boot default" assignment after the DERPMap
+     * always found the home region already set.
+     * The same with the netcheck override off and nothing configured: the
+     * home region is the built-in default, not the echo - which is whatever
+     * an earlier boot with the override on had measured. */
+    if (ml->config.preferred_derp_region || !ml->config.netcheck_override_enabled) {
+        ml->derp_home_region = ml->derp_region_default;
+    }
 
     ml->state = ML_STATE_IDLE;
     ml->register_user_id = -1;        /* "no RegisterResponse yet" */
@@ -723,6 +735,10 @@ esp_err_t microlink_rebind(microlink_t *ml) {
     return ESP_OK;
 }
 
+uint32_t microlink_netmaps_applied(const microlink_t *ml) {
+    return ml ? ml->netmaps_applied : 0;
+}
+
 int microlink_get_peer_count(const microlink_t *ml) {
     return ml ? ml->peer_count : 0;
 }
@@ -748,6 +764,9 @@ esp_err_t microlink_get_peer_info(const microlink_t *ml, int index, microlink_pe
         return ESP_ERR_INVALID_ARG;
     }
     const ml_peer_t *p = &ml->peers[index];
+    /* remove_peer() and the evictions only clear the flag of a slot below
+     * peer_count: its address and routes are no longer the peer's. */
+    if (!p->active) return ESP_ERR_NOT_FOUND;
     info->vpn_ip = p->vpn_ip;
     strncpy(info->hostname, p->hostname, sizeof(info->hostname) - 1);
     memcpy(info->public_key, p->public_key, 32);
@@ -766,6 +785,18 @@ esp_err_t microlink_get_peer_info(const microlink_t *ml, int index, microlink_pe
         info->subnet_routes[r] = p->subnet_routes[r];
     }
     return ESP_OK;
+}
+
+int microlink_get_parked_peer_slots(const microlink_t *ml) {
+    return ml ? ml_wg_mgr_parked_slots() : 0;
+}
+
+esp_err_t microlink_get_parked_peer_info(const microlink_t *ml, int index,
+                                         microlink_parked_peer_info_t *info) {
+    if (!ml || !info || index < 0 || index >= ml_wg_mgr_parked_slots()) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return ml_wg_mgr_parked_get(index, info) ? ESP_OK : ESP_ERR_NOT_FOUND;
 }
 
 esp_err_t microlink_get_diag(const microlink_t *ml, microlink_diag_t *out) {
