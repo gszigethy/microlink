@@ -21,7 +21,8 @@ void esp_fill_random(void *buf, size_t len);
 
 void ml_noise_init(ml_noise_state_t *state,
                     const uint8_t *local_private, const uint8_t *local_public,
-                    const uint8_t *remote_public);
+                    const uint8_t *remote_public,
+                    uint16_t protocol_ver);
 esp_err_t ml_noise_write_msg1(ml_noise_state_t *state, uint8_t *out, size_t *out_len);
 esp_err_t ml_noise_read_msg2(ml_noise_state_t *state, const uint8_t *msg, size_t len);
 esp_err_t ml_noise_encrypt(const uint8_t *key, uint64_t nonce,

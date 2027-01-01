@@ -59,7 +59,7 @@ int main(void) {
             priv[0] &= 248; priv[31] &= 127; priv[31] |= 64;
             ml_x25519_base(pub, priv, 1);
             if (unhex(a1, &srv) != 32) return 2;
-            ml_noise_init(&st, priv, pub, srv);
+            ml_noise_init(&st, priv, pub, srv, ML_CTRL_PROTOCOL_VER);
             if (ml_noise_write_msg1(&st, msg1, &len) != ESP_OK) return 2;
             put("PUB", pub, 32); printf("\n");
             put("MSG1", msg1, len); printf("\n");
