@@ -24,8 +24,6 @@
 #include "freertos/event_groups.h"
 #include "freertos/semphr.h"
 #include "mbedtls/ssl.h"
-#include "mbedtls/entropy.h"
-#include "mbedtls/ctr_drbg.h"
 #include "esp_heap_caps.h"
 /* Forward-declare esp_tls_t so we can hold a pointer without pulling in
  * the full esp_tls.h header (esp-tls REQUIRES added in CMakeLists). */
@@ -55,19 +53,38 @@ extern "C" {
  * left as-is — they run closer to their ceiling. */
 #define ML_TASK_NET_IO_STACK    (6 * 1024)   /* was 8K; ~3K peak observed */
 #define ML_TASK_NET_IO_PRIO     7
+/* Single-core chips (ESP32-C3/C6, ...) have no core 1; pinning a task there
+ * asserts in xTaskCreatePinnedToCore. ML_CORE(n) folds the second core onto
+ * core 0 in a unicore build and is the identity on dual-core chips. */
+#if CONFIG_FREERTOS_UNICORE || (defined(portNUM_PROCESSORS) && portNUM_PROCESSORS == 1)
+#define ML_CORE(n) 0
+#else
+#define ML_CORE(n) (n)
+#endif
+
 #define ML_TASK_NET_IO_CORE     0
 
 #define ML_TASK_DERP_TX_STACK   (10 * 1024)  /* was 14K; ~3.7K peak observed */
 #define ML_TASK_DERP_TX_PRIO    5
 #define ML_TASK_DERP_TX_CORE    0
 
+/* IDF 6 (mbedTLS 4) uses about 1 KB more of this stack: against Headscale 960 bytes
+ * were left of 12K, 1990 under IDF 5.5 (measured in esphome-tailscale). */
+#include "esp_idf_version.h"
+#if ESP_IDF_VERSION_MAJOR >= 6
+#define ML_TASK_COORD_STACK     (14 * 1024)
+#else
 #define ML_TASK_COORD_STACK     (12 * 1024)
+#endif
 #define ML_TASK_COORD_PRIO      5
-#define ML_TASK_COORD_CORE      1
+#define ML_TASK_COORD_CORE      ML_CORE(1)
 
 #define ML_TASK_WG_MGR_STACK    (8 * 1024)
+/* With the hybrid handshake on: ML-KEM-768 takes about 3 KB more of this task's stack
+ * (free minimum measured 4324 B classical, 1284 B hybrid, of the 8 KB). */
+#define ML_TASK_WG_MGR_STACK_PQ (12 * 1024)
 #define ML_TASK_WG_MGR_PRIO     7
-#define ML_TASK_WG_MGR_CORE     1
+#define ML_TASK_WG_MGR_CORE     ML_CORE(1)
 
 /* Queue depths */
 /* TX 16->64 (2026-05-27): absorb speedtest bursts so packets queue instead of
@@ -78,6 +95,9 @@ extern "C" {
 /* WG RX 8->32 (2026-05-27): download-direction frames arrive in bursts via DERP;
  * depth 8 overflowed and silently dropped → TCP loss → exit-node throughput
  * collapse. ml_rx_packet_t is small (ptr+len+meta); 32 is ~1KB internal. */
+#define ML_WG_RX_WAIT_MS        10   /* net_io: wait for the next packet of a WireGuard burst */
+#define ML_WG_RX_BURST          32   /* net_io: packets before the other sockets get a look */
+#define ML_STUN_NAT_CHECK_TRIES  5   /* coord: NAT-check probes to the second STUN server */
 #define ML_WG_RX_QUEUE_DEPTH    32
 #define ML_STUN_RX_QUEUE_DEPTH  4
 #define ML_COORD_CMD_QUEUE_DEPTH 4
@@ -108,6 +128,11 @@ extern "C" {
 #define ML_CTRL_HOST            "controlplane.tailscale.com"
 #define ML_CTRL_PORT            443
 #define ML_CTRL_PROTOCOL_VER    131
+/* tailcfg.CapabilityVersion 152: "Client supports hybrid post-quantum handshakes".
+ * A peer at or above it is spoken to with the hybrid handshake (when enabled here). */
+#define ML_CAP_HYBRID_HANDSHAKE 152
+/* tailcfg/nodecap: a peer carrying this in its CapMap is spoken to classically. */
+#define ML_NODECAP_DISABLE_HYBRID "https://tailscale.com/cap/disable-hybrid-handshakes"
 
 /* Hostinfo.IPNVersion is supplied per-device via microlink_config_t.ipn_version
  * (the ESPHome `ipn_version:` option). Empty/NULL => the field is omitted, so the
@@ -264,6 +289,7 @@ typedef struct {
     uint8_t *data;              /* Heap-allocated payload (caller frees on failure) */
     size_t len;                 /* Payload length */
     uint8_t frame_type;         /* DERP frame type (0x04 = SendPacket) */
+    uint8_t conn_idx;           /* Non-SendPacket frames: 0 = home, n = derp_extra[n-1] */
 } ml_derp_tx_item_t;
 
 /* Received packet (from net_io to disco/wg queues) */
@@ -321,6 +347,14 @@ typedef struct {
      * the control plane (true = peer is connected to tailnet, false = offline). */
     bool has_online;
     bool online;
+    /* Node.Cap (the peer's capability version) and whether its CapMap carries
+     * ML_NODECAP_DISABLE_HYBRID. A full node always sets both has_ flags (an
+     * absent field is 0 / an empty map); a PeersChangedPatch entry sets them
+     * only for the fields it carries. */
+    bool has_cap;
+    uint16_t cap;
+    bool has_capmap;
+    bool no_hybrid;
     /* Tailscale NodeID — int64 in the wire format. Stored so PeersChangedPatch
      * deltas (which carry only NodeID, not Key) can be matched back to the
      * peer slot. has_node_id distinguishes "not parsed" from "parsed as 0". */
@@ -422,6 +456,13 @@ typedef struct {
      * NVS cache until the control plane lists it: such a peer is the second
      * choice for eviction when the table is full (evict_offline_peer). */
     bool netmap_confirmed;
+    /* The peer's capability version and its disable-hybrid-handshakes capability,
+     * from the netmap; 0 / false until a netmap says otherwise (a peer restored
+     * from NVS starts classical). hybrid = the handshake kind derived from them
+     * and from config.pq_hybrid_enabled, as last given to the WireGuard layer. */
+    uint16_t cap;
+    bool no_hybrid;
+    bool hybrid;
 
     /* Tailscale NodeID — primary key for PeersChangedPatch deltas, which
      * normally carry only NodeID (Key is only sent on key rotation). 0 means
@@ -477,6 +518,8 @@ typedef struct {
     uint64_t tx_nonce;
     uint64_t rx_nonce;
     bool handshake_complete;
+    /* The capability version of this handshake: in the prologue and in the header of message 1. */
+    uint16_t protocol_ver;
 } ml_noise_state_t;
 
 /* ============================================================================
@@ -487,8 +530,6 @@ typedef struct {
     int sockfd;                     /* Raw TCP socket */
     mbedtls_ssl_context ssl;        /* TLS context (owned exclusively by DERP I/O task) */
     mbedtls_ssl_config ssl_conf;
-    mbedtls_entropy_context entropy;
-    mbedtls_ctr_drbg_context ctr_drbg;
     bool connected;
     volatile bool rx_parked;        /* reader sets true when NOT touching the ssl context */
     uint64_t last_recv_ms;          /* For keepalive watchdog */
@@ -499,7 +540,21 @@ typedef struct {
     mbedtls_ssl_session saved_session;
     bool have_saved_session;
     char saved_session_name[64];    /* TLS name the session was verified for */
+    uint16_t region_id;             /* Extra connections: the region they are open to */
+    uint64_t last_used_ms;          /* Extra connections: last RecvPacket or frame we sent */
+    uint32_t pkts_tx, pkts_rx;      /* SendPacket / RecvPacket frames since the open (extra connections) */
 } ml_derp_conn_t;
+
+/* Extra relay connections to peers' home regions: a region only forwards to
+ * clients connected to it (tailscale magicsock keeps one client per region). */
+#define ML_DERP_EXTRA_CONNS     2
+#define ML_DERP_ROUTES          32
+
+/* Which connection last delivered a RecvPacket from a peer (magicsock derpRoute). */
+typedef struct {
+    uint8_t key[32];
+    uint8_t conn;                   /* 0 = empty, else connection index + 1 (index 0 = home, n = derp_extra[n-1]) */
+} ml_derp_route_t;
 
 /* ============================================================================
  * Main Context
@@ -583,6 +638,16 @@ struct microlink_s {
     /* DERP connection (owned exclusively by DERP I/O task after connect) */
     /* Connection setup by coord task, then handed to DERP I/O task */
     ml_derp_conn_t derp;
+    /* Extra relay connections, opened and closed by the DERP I/O task on demand.
+     * derp_route: written by the RX path and the I/O task under a spinlock.
+     * derp_extra_retry: regions whose open failed, not retried until until_ms. */
+    ml_derp_conn_t derp_extra[ML_DERP_EXTRA_CONNS];
+    ml_derp_route_t derp_route[ML_DERP_ROUTES];
+    uint8_t derp_route_next;
+    struct {
+        uint16_t region;
+        uint64_t until_ms;
+    } derp_extra_retry[4];
 
     /* Sockets for net_io select() loop */
     int disco_sock4;                    /* UDP socket for DISCO + direct WG */
@@ -639,6 +704,8 @@ struct microlink_s {
 
     /* Symmetric NAT detection */
     uint16_t stun_secondary_port;   /* Mapped port from second STUN server */
+    uint32_t stun_public_src;       /* Server that reported stun_public_port (host order) */
+    uint8_t stun_nat_tries;         /* NAT-check probes sent to the fallback */
     bool stun_nat_checked;          /* true if symmetric NAT check completed */
     bool nat_mapping_varies;        /* true = symmetric NAT (direct won't work) */
 
@@ -711,7 +778,18 @@ struct microlink_s {
 
     /* Key expiry (parsed from MapResponse self-node) */
     int64_t key_expiry_epoch;       /* Unix epoch seconds, 0 = no expiry */
-    bool key_expired;               /* true if Node.Expired == true */
+    bool key_expired;               /* Node.Expired, or KeyExpiry passed by the control plane's clock */
+    /* MapResponse.ControlTime and when it arrived: the control plane's clock,
+     * advanced with our uptime, so that KeyExpiry can be compared without
+     * relying on SNTP. 0 = none received yet. */
+    int64_t control_time_epoch;
+    uint64_t control_time_rx_ms;
+    uint64_t expiry_reregister_ms;  /* last re-registration started because of an expired key */
+    /* The node key was replaced while the WireGuard interface was up: the
+     * application has to restart the instance (microlink_restart_requested). */
+    volatile bool restart_requested;
+    microlink_restart_cb_t restart_cb;
+    void *restart_cb_data;
 
     /* Resolved timing (set during init from config, 0 = default) */
     uint32_t t_disco_heartbeat_ms;
@@ -788,9 +866,18 @@ void ml_derp_disconnect(microlink_t *ml);
 void ml_derp_free_saved_session(microlink_t *ml);
 
 /* Every microlink task calls this as its LAST statement before
- * vTaskDelete(NULL): after it returns the task must not touch ml again,
+ * ml_task_delete_self(): after it returns the task must not touch ml again,
  * because microlink_stop() may already be tearing the instance down. */
 void ml_task_exiting(microlink_t *ml);
+
+/* Create / end the five tasks that microlink_start() creates. With CONFIG_ML_TASK_STACKS_IN_PSRAM (and PSRAM present)
+ * the stack comes from PSRAM and the task block from internal RAM, both via the WithCaps API; such a task must end
+ * with vTaskDeleteWithCaps(NULL) or its stack and block leak. ml_task_delete_self() picks the right call. Use it
+ * ONLY in tasks created by ml_task_create(), never in other tasks. */
+BaseType_t ml_task_create(TaskFunction_t fn, const char *name, uint32_t stack, void *arg,
+                          UBaseType_t prio, TaskHandle_t *h, BaseType_t core);
+void ml_task_delete_self(void);
+void ml_rotate_node_key(microlink_t *ml);
 esp_err_t ml_derp_queue_send(microlink_t *ml, const uint8_t *dest_key,
                               const uint8_t *data, size_t len);
 
@@ -848,7 +935,8 @@ bool ml_stun_parse_response_ipv6(const uint8_t *data, size_t len,
 /* ml_noise.c */
 void ml_noise_init(ml_noise_state_t *state,
                     const uint8_t *local_private, const uint8_t *local_public,
-                    const uint8_t *remote_public);
+                    const uint8_t *remote_public,
+                   uint16_t protocol_ver);
 esp_err_t ml_noise_write_msg1(ml_noise_state_t *state, uint8_t *out, size_t *out_len);
 esp_err_t ml_noise_read_msg2(ml_noise_state_t *state, const uint8_t *msg, size_t len);
 esp_err_t ml_noise_encrypt(const uint8_t *key, uint64_t nonce,

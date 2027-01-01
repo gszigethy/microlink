@@ -34,6 +34,12 @@ typedef struct {
     bool enable_stun;           /* Enable STUN endpoint discovery */
     bool enable_disco;          /* Enable DISCO NAT traversal */
     uint8_t max_peers;          /* Max simultaneous peers (default: 16) */
+    uint16_t wg_port;           /* Local UDP port of the WireGuard/DISCO socket (0 = 51820;
+                                 * not used in zero-copy mode, which takes an ephemeral one).
+                                 * Devices behind the same NAT need different ports:
+                                 * with the same one the router maps all but the first
+                                 * to another external port per destination, and the
+                                 * endpoint learned from STUN is that of another device. */
     int8_t wifi_tx_power_dbm;   /* WiFi TX power in dBm (0 = default 19.5) */
 
     /* Priority peer: guaranteed a WG slot even when peer table is full.
@@ -94,6 +100,14 @@ typedef struct {
      *     replaces the configured region as well. */
     bool netcheck_override_enabled;
     uint32_t netcheck_override_threshold_ms;
+
+    /* Hybrid post-quantum WireGuard handshake (X25519 + ML-KEM-768, Tailscale
+     * 1.106). Off by default. When on, the hybrid handshake is used with every
+     * peer whose netmap entry says it supports it (capability version >= 152
+     * and no disable-hybrid-handshakes capability), and the classical one with
+     * all others. The two ends decide from the netmap alone and there is no
+     * fallback on the wire, exactly as in the official client. */
+    bool pq_hybrid_enabled;
 
     /* User-selected default DERP region. The control plane does NOT compute
      * its own suggestion (Tailscale Go-style: control plane just echoes
@@ -416,6 +430,20 @@ esp_err_t microlink_send(microlink_t *ml, uint32_t dest_vpn_ip,
  * @brief Register callbacks
  */
 void microlink_set_state_callback(microlink_t *ml, microlink_state_cb_t cb, void *user_data);
+
+/**
+ * @brief The instance has to be restarted by the application
+ *
+ * Set when the node key expired and was replaced while the instance was
+ * running: the WireGuard interface and the relay session hold the old key
+ * and cannot be re-keyed in place. The application does stop / destroy /
+ * init / start; the new instance loads the new key and registers with it.
+ * The callback is called once, from the coordination task: do not stop the
+ * instance from inside it, hand the restart to another task.
+ */
+typedef void (*microlink_restart_cb_t)(microlink_t *ml, void *user_data);
+void microlink_set_restart_callback(microlink_t *ml, microlink_restart_cb_t cb, void *user_data);
+bool microlink_restart_requested(const microlink_t *ml);
 void microlink_set_peer_callback(microlink_t *ml, microlink_peer_cb_t cb, void *user_data);
 void microlink_set_data_callback(microlink_t *ml, microlink_data_cb_t cb, void *user_data);
 

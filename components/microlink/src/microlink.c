@@ -21,6 +21,19 @@
 #include <fcntl.h>
 #include <time.h>
 #include "lwip/sockets.h"
+#if CONFIG_ML_TASK_STACKS_IN_PSRAM
+#include "esp_idf_version.h"
+#include "freertos/idf_additions.h"
+/* vTaskDeleteWithCaps(NULL) frees the calling task itself only from these ESP-IDF releases on (checked in
+ * components/freertos/esp_additions/idf_additions.c of each tag: the branch for xTaskToDelete == the current task).
+ * In older releases it ends the task without freeing its stack and block, which brings the leak back. */
+#if !((ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 4, 0)) || \
+      (ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 3, 1) && ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(5, 4, 0)) || \
+      (ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 3) && ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(5, 3, 0)) || \
+      (ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 5) && ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(5, 2, 0)))
+#error "CONFIG_ML_TASK_STACKS_IN_PSRAM needs ESP-IDF 5.1.5, 5.2.3, 5.3.1, 5.4.0 or newer: older releases do not free a WithCaps task that deletes itself"
+#endif
+#endif
 #include "wireguard-platform.h"
 
 #ifdef CONFIG_ML_ENABLE_CELLULAR
@@ -37,6 +50,7 @@ static const char *TAG = "microlink";
 #define NVS_KEY_WG_PUB      "wg_public"
 #define NVS_KEY_DISCO_PRI   "disco_pri"
 #define NVS_KEY_DISCO_PUB   "disco_pub"
+#define NVS_KEY_CAP_VER     "cap_ver"
 
 /* X25519 from ml_x25519.h */
 #include "ml_x25519.h"
@@ -91,10 +105,33 @@ static esp_err_t load_or_generate_keys(microlink_t *ml) {
 
     /* DISCO key */
     key_len = 32;
+    /* The capability version this start announces, against the one the last start
+     * announced. The control plane hands a node's changed capability version to its
+     * peers only together with a change the peers use (measured: home relay region,
+     * routes; never the version or the Hostinfo alone), and a peer that keeps the old
+     * version picks the wrong handshake kind for us, with no fallback. tailscaled never
+     * meets this because it takes a new disco key at every start; here the disco key is
+     * persistent, so a changed version gets a new one. */
+    uint16_t cap_ver = ml->config.pq_hybrid_enabled ? ML_CAP_HYBRID_HANDSHAKE : ML_CTRL_PROTOCOL_VER;
+    uint16_t cap_ver_last = 0;
+    /* No stored value: firmware before this one, which always announced ML_CTRL_PROTOCOL_VER. */
+    if (nvs_get_u16(nvs, NVS_KEY_CAP_VER, &cap_ver_last) != ESP_OK) cap_ver_last = 0;
+    bool cap_ver_stored = (cap_ver_last != 0);
+    if (!cap_ver_stored) cap_ver_last = ML_CTRL_PROTOCOL_VER;
+    bool cap_ver_changed = (cap_ver_last != cap_ver);
+    bool disco_renewed = false;
+    if (cap_ver_changed || !cap_ver_stored) {
+        nvs_set_u16(nvs, NVS_KEY_CAP_VER, cap_ver);
+    }
     if (nvs_get_blob(nvs, NVS_KEY_DISCO_PRI, ml->disco_private_key, &key_len) != ESP_OK) {
         generate_keypair(ml->disco_private_key, ml->disco_public_key);
         need_save = true;
         ESP_LOGI(TAG, "Generated new DISCO key");
+    } else if (cap_ver_changed) {
+        /* Not need_save: the identity (machine and node key) is the stored one. */
+        generate_keypair(ml->disco_private_key, ml->disco_public_key);
+        disco_renewed = true;
+        ESP_LOGI(TAG, "Generated new DISCO key (capability version %u -> %u)", (unsigned)cap_ver_last, (unsigned)cap_ver);
     } else {
         key_len = 32;
         nvs_get_blob(nvs, NVS_KEY_DISCO_PUB, ml->disco_public_key, &key_len);
@@ -110,6 +147,11 @@ static esp_err_t load_or_generate_keys(microlink_t *ml) {
         nvs_commit(nvs);
         ESP_LOGI(TAG, "Keys saved to NVS");
     } else {
+        if (disco_renewed) {
+            nvs_set_blob(nvs, NVS_KEY_DISCO_PRI, ml->disco_private_key, 32);
+            nvs_set_blob(nvs, NVS_KEY_DISCO_PUB, ml->disco_public_key, 32);
+        }
+        if (disco_renewed || cap_ver_changed || !cap_ver_stored) nvs_commit(nvs);
         ESP_LOGI(TAG, "Keys loaded from NVS");
     }
     /* All three keypairs survived = persistent identity. Surfaced to
@@ -214,6 +256,10 @@ microlink_t *microlink_init(const microlink_config_t *config) {
     ml->stun_sock = -1;
     ml->stun_sock6 = -1;
     ml->derp.sockfd = -1;
+    for (int i = 0; i < ML_DERP_EXTRA_CONNS; i++) {
+        ml->derp_extra[i].sockfd = -1;
+        ml->derp_extra[i].rx_parked = true;
+    }
 
     /* Resolve timing (0 = use defaults from #defines) */
     ml->t_disco_heartbeat_ms = ml->config.disco_heartbeat_ms ? ml->config.disco_heartbeat_ms : ML_DISCO_HEARTBEAT_MS;
@@ -417,7 +463,7 @@ esp_err_t microlink_start(microlink_t *ml) {
 
 bsd_socket_fallback:
 #endif
-    /* Create DISCO/magicsock UDP socket (port 51820 = WireGuard standard)
+    /* Create DISCO/magicsock UDP socket (config.wg_port, 51820 by default)
      * This is the single socket for ALL direct UDP traffic: DISCO pings/pongs,
      * CallMeMaybe probes, and WireGuard encrypted data.
      * Matches v1 microlink_disco_init() and tailscale's pconn4. */
@@ -425,13 +471,16 @@ bsd_socket_fallback:
     if (ml->disco_sock4 >= 0) {
         struct sockaddr_in bind_addr = {
             .sin_family = AF_INET,
-            .sin_port = htons(51820),
+            .sin_port = htons(ml->config.wg_port ? ml->config.wg_port : 51820),
             .sin_addr.s_addr = INADDR_ANY,
         };
         if (ml_bind(ml->disco_sock4, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) < 0) {
-            ESP_LOGW(TAG, "Failed to bind port 51820 (errno=%d), trying ephemeral", errno);
+            ESP_LOGW(TAG, "Failed to bind port %u (errno=%d), trying ephemeral",
+                     (unsigned)ntohs(bind_addr.sin_port), errno);
             bind_addr.sin_port = 0;
-            ml_bind(ml->disco_sock4, (struct sockaddr *)&bind_addr, sizeof(bind_addr));
+            if (ml_bind(ml->disco_sock4, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) < 0) {
+                ESP_LOGE(TAG, "Failed to bind the DISCO/WireGuard UDP socket (errno=%d)", errno);
+            }
         }
 
         /* Mark packets as DSCP 46 (Expedited Forwarding) → WMM AC_VO.
@@ -440,16 +489,29 @@ bsd_socket_fallback:
         int tos = 0xB8;  /* DSCP 46 = EF, TOS byte = 46 << 2 = 184 */
         setsockopt(ml->disco_sock4, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
 
-        /* Set non-blocking for select() in net_io */
-        int flags = ml_fcntl(ml->disco_sock4, F_GETFL, 0);
-        ml_fcntl(ml->disco_sock4, F_SETFL, flags | O_NONBLOCK);
+        /* net_io waits for the next packet of a WireGuard burst in recvfrom()
+         * itself, so the socket blocks for at most ML_WG_RX_WAIT_MS. Where the
+         * timeout cannot be set (AT modem sockets) it stays non-blocking and
+         * net_io goes back to select() after each packet. */
+        struct timeval rx_wait = { .tv_sec = 0, .tv_usec = ML_WG_RX_WAIT_MS * 1000 };
+        if (setsockopt(ml->disco_sock4, SOL_SOCKET, SO_RCVTIMEO, &rx_wait, sizeof(rx_wait)) < 0) {
+            int flags = ml_fcntl(ml->disco_sock4, F_GETFL, 0);
+            ml_fcntl(ml->disco_sock4, F_SETFL, flags | O_NONBLOCK);
+        }
 
         /* Record the actual bound port (getsockname not wrapped — AT sockets use stored port) */
-        struct sockaddr_in local_addr;
+        struct sockaddr_in local_addr = {0};
         socklen_t addr_len = sizeof(local_addr);
-        getsockname(ml->disco_sock4, (struct sockaddr *)&local_addr, &addr_len);
+        if (getsockname(ml->disco_sock4, (struct sockaddr *)&local_addr, &addr_len) < 0) {
+            local_addr.sin_port = 0;
+        }
         ml->disco_local_port = ntohs(local_addr.sin_port);
-        ESP_LOGI(TAG, "DISCO/magicsock UDP socket bound to port %d", ml->disco_local_port);
+        if (ml->disco_local_port != ntohs(bind_addr.sin_port) || ml->disco_local_port == 0) {
+            ESP_LOGW(TAG, "DISCO/magicsock UDP socket is on port %d, not on the configured one",
+                     ml->disco_local_port);
+        } else {
+            ESP_LOGI(TAG, "DISCO/magicsock UDP socket bound to port %d", ml->disco_local_port);
+        }
     } else {
         ESP_LOGE(TAG, "Failed to create DISCO socket: errno=%d", errno);
     }
@@ -461,16 +523,16 @@ skip_bsd_socket:
     /* Create tasks */
     BaseType_t ret;
 
-    ret = xTaskCreatePinnedToCore(ml_net_io_task, "ml_net_io", ML_TASK_NET_IO_STACK,
-                                   ml, ML_TASK_NET_IO_PRIO, &ml->net_io_task, ML_TASK_NET_IO_CORE);
+    ret = ml_task_create(ml_net_io_task, "ml_net_io", ML_TASK_NET_IO_STACK,
+                         ml, ML_TASK_NET_IO_PRIO, &ml->net_io_task, ML_TASK_NET_IO_CORE);
     if (ret != pdPASS) {
         ESP_LOGE(TAG, "Failed to create net_io task");
         return ESP_FAIL;
     }
     __atomic_add_fetch(&ml->tasks_alive, 1, __ATOMIC_SEQ_CST);
 
-    ret = xTaskCreatePinnedToCore(ml_derp_tx_task, "ml_derp_tx", ML_TASK_DERP_TX_STACK,
-                                   ml, ML_TASK_DERP_TX_PRIO, &ml->derp_tx_task, ML_TASK_DERP_TX_CORE);
+    ret = ml_task_create(ml_derp_tx_task, "ml_derp_tx", ML_TASK_DERP_TX_STACK,
+                         ml, ML_TASK_DERP_TX_PRIO, &ml->derp_tx_task, ML_TASK_DERP_TX_CORE);
     if (ret != pdPASS) {
         ESP_LOGE(TAG, "Failed to create derp_tx task");
         return ESP_FAIL;
@@ -481,24 +543,25 @@ skip_bsd_socket:
      * and TX (mbedtls_ssl_write) run concurrently on the same ssl context (one
      * reader + one writer = the documented mbedtls threading model). Same
      * stack/prio/core as the writer so the two time-slice predictably on core 0. */
-    ret = xTaskCreatePinnedToCore(ml_derp_rx_task, "ml_derp_rx", ML_TASK_DERP_TX_STACK,
-                                   ml, ML_TASK_DERP_TX_PRIO, &ml->derp_rx_task, ML_TASK_DERP_TX_CORE);
+    ret = ml_task_create(ml_derp_rx_task, "ml_derp_rx", ML_TASK_DERP_TX_STACK,
+                         ml, ML_TASK_DERP_TX_PRIO, &ml->derp_rx_task, ML_TASK_DERP_TX_CORE);
     if (ret != pdPASS) {
         ESP_LOGE(TAG, "Failed to create derp_rx task");
         return ESP_FAIL;
     }
     __atomic_add_fetch(&ml->tasks_alive, 1, __ATOMIC_SEQ_CST);
 
-    ret = xTaskCreatePinnedToCore(ml_coord_task, "ml_coord", ML_TASK_COORD_STACK,
-                                   ml, ML_TASK_COORD_PRIO, &ml->coord_task, ML_TASK_COORD_CORE);
+    ret = ml_task_create(ml_coord_task, "ml_coord", ML_TASK_COORD_STACK,
+                         ml, ML_TASK_COORD_PRIO, &ml->coord_task, ML_TASK_COORD_CORE);
     if (ret != pdPASS) {
         ESP_LOGE(TAG, "Failed to create coord task");
         return ESP_FAIL;
     }
     __atomic_add_fetch(&ml->tasks_alive, 1, __ATOMIC_SEQ_CST);
 
-    ret = xTaskCreatePinnedToCore(ml_wg_mgr_task, "ml_wg_mgr", ML_TASK_WG_MGR_STACK,
-                                   ml, ML_TASK_WG_MGR_PRIO, &ml->wg_mgr_task, ML_TASK_WG_MGR_CORE);
+    ret = ml_task_create(ml_wg_mgr_task, "ml_wg_mgr",
+                         ml->config.pq_hybrid_enabled ? ML_TASK_WG_MGR_STACK_PQ : ML_TASK_WG_MGR_STACK,
+                         ml, ML_TASK_WG_MGR_PRIO, &ml->wg_mgr_task, ML_TASK_WG_MGR_CORE);
     if (ret != pdPASS) {
         ESP_LOGE(TAG, "Failed to create wg_mgr task");
         return ESP_FAIL;
@@ -539,6 +602,9 @@ esp_err_t microlink_stop(microlink_t *ml) {
      * without invalidating the fd, so each task still closes its own socket
      * in its normal error path and there is no double-close / fd-reuse race. */
     if (ml->derp.sockfd >= 0) shutdown(ml->derp.sockfd, SHUT_RDWR);
+    for (int i = 0; i < ML_DERP_EXTRA_CONNS; i++) {
+        if (ml->derp_extra[i].sockfd >= 0) shutdown(ml->derp_extra[i].sockfd, SHUT_RDWR);
+    }
     if (ml->coord_sock >= 0)  shutdown(ml->coord_sock,  SHUT_RDWR);
     /* TLS control-plane connection: coord_sock is -1 and the fd lives inside
      * the esp_tls handle — shut that down too so a blocked esp_tls_conn_read
@@ -559,7 +625,7 @@ esp_err_t microlink_stop(microlink_t *ml) {
     }
 
     /* Wait for tasks to exit (they check ML_EVT_SHUTDOWN_REQUEST).
-     * Tasks call vTaskDelete(NULL) to self-delete, so we must NOT call
+     * Tasks self-delete (ml_task_delete_self), so we must NOT call
      * vTaskDelete() on them again — that causes a crash in uxListRemove
      * because the task's list node is already invalid. Wait for them to
      * sign off (ml_task_exiting) -- bounded, but NOT a fixed delay: a
@@ -692,6 +758,27 @@ void microlink_destroy(microlink_t *ml) {
 /* ============================================================================
  * State Queries
  * ========================================================================== */
+
+#if CONFIG_ML_TASK_STACKS_IN_PSRAM
+/* Use PSRAM stacks only if PSRAM is actually present. That does not change at runtime, so create and delete always agree. */
+static bool ml_stacks_in_psram(void) { return heap_caps_get_total_size(MALLOC_CAP_SPIRAM) > 0; }
+#endif
+
+BaseType_t ml_task_create(TaskFunction_t fn, const char *name, uint32_t stack, void *arg,
+                          UBaseType_t prio, TaskHandle_t *h, BaseType_t core) {
+#if CONFIG_ML_TASK_STACKS_IN_PSRAM
+    if (ml_stacks_in_psram())
+        return xTaskCreatePinnedToCoreWithCaps(fn, name, stack, arg, prio, h, core, MALLOC_CAP_SPIRAM);
+#endif
+    return xTaskCreatePinnedToCore(fn, name, stack, arg, prio, h, core);
+}
+
+void ml_task_delete_self(void) {
+#if CONFIG_ML_TASK_STACKS_IN_PSRAM
+    if (ml_stacks_in_psram()) { vTaskDeleteWithCaps(NULL); return; }
+#endif
+    vTaskDelete(NULL);
+}
 
 void ml_task_exiting(microlink_t *ml) {
     if (ml) __atomic_sub_fetch(&ml->tasks_alive, 1, __ATOMIC_SEQ_CST);
@@ -901,6 +988,35 @@ esp_err_t microlink_send(microlink_t *ml, uint32_t dest_vpn_ip,
 /* ============================================================================
  * Callbacks
  * ========================================================================== */
+
+/* Replace the node (WireGuard) key and persist it. The machine key and the
+ * DISCO key stay: the control plane recognises the machine, and the node key
+ * is the part that expires. Called from the coord task when the control plane
+ * reports the node key as expired (RegisterResponse.NodeKeyExpired). */
+void ml_rotate_node_key(microlink_t *ml) {
+    generate_keypair(ml->wg_private_key, ml->wg_public_key);
+    ESP_LOGW(TAG, "Generated a new node key (nodekey:%02x%02x%02x%02x...)",
+             ml->wg_public_key[0], ml->wg_public_key[1], ml->wg_public_key[2], ml->wg_public_key[3]);
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs);
+    if (err != ESP_OK) {
+        /* Same as at boot: the key works, it just does not survive a reboot. */
+        ESP_LOGW(TAG, "NVS open failed (%d), the new node key is not persisted", err);
+        return;
+    }
+    nvs_set_blob(nvs, NVS_KEY_WG_PRI, ml->wg_private_key, 32);
+    nvs_set_blob(nvs, NVS_KEY_WG_PUB, ml->wg_public_key, 32);
+    nvs_commit(nvs);
+    nvs_close(nvs);
+}
+
+void microlink_set_restart_callback(microlink_t *ml, microlink_restart_cb_t cb, void *user_data) {
+    if (ml) { ml->restart_cb = cb; ml->restart_cb_data = user_data; }
+}
+
+bool microlink_restart_requested(const microlink_t *ml) {
+    return ml != NULL && ml->restart_requested;
+}
 
 void microlink_set_state_callback(microlink_t *ml, microlink_state_cb_t cb, void *user_data) {
     if (ml) { ml->state_cb = cb; ml->state_cb_data = user_data; }
