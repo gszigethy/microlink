@@ -299,6 +299,39 @@ static int hex_to_bytes32(const char *hex, uint8_t out[32]) {
     return 0;
 }
 
+/* The capability version this node announces (key fetch, Noise header, Register/MapRequest).
+ * 152 says "this client speaks the hybrid handshake": every 1.106+ peer then uses it with
+ * us and drops the classical one, so it is announced only while the switch is on. */
+static int ml_ctrl_protocol_ver(const microlink_t *ml)
+{
+    return ml->config.pq_hybrid_enabled ? ML_CAP_HYBRID_HANDSHAKE : ML_CTRL_PROTOCOL_VER;
+}
+
+/* Node.Cap and the disable-hybrid-handshakes entry of Node.CapMap, from a full node
+ * (full = true: an absent field means 0 / no capabilities) or from a PeersChangedPatch
+ * entry (a field that is absent, zero or null has not changed). */
+static void parse_peer_cap(const cJSON *node, ml_peer_update_t *update, bool full)
+{
+    const cJSON *cap = cJSON_GetObjectItem(node, "Cap");
+    if (cap && cJSON_IsNumber(cap) && cap->valuedouble >= 0 && cap->valuedouble <= 65535) {
+        if (full || cap->valuedouble > 0) {
+            update->has_cap = true;
+            update->cap = (uint16_t)cap->valuedouble;
+        }
+    } else if (full) {
+        update->has_cap = true;
+        update->cap = 0;
+    }
+    const cJSON *capmap = cJSON_GetObjectItem(node, "CapMap");
+    if (capmap && cJSON_IsObject(capmap)) {
+        update->has_capmap = true;
+        update->no_hybrid = cJSON_HasObjectItem(capmap, ML_NODECAP_DISABLE_HYBRID);
+    } else if (full) {
+        update->has_capmap = true;
+        update->no_hybrid = false;
+    }
+}
+
 /* Parse the /key?v=<ML_CTRL_PROTOCOL_VER> HTTP response (already NUL-terminated).
  * Skips HTTP headers, handles chunked transfer encoding, decodes the JSON
  * "publicKey":"mkey:<64 hex>" field, and hex-decodes the 32-byte Noise pubkey
@@ -364,7 +397,7 @@ static int fetch_server_pubkey(microlink_t *ml, const char *host, const char *po
     /* ------------------------------------------------------------------ */
     if (ml->use_tls) {
         ESP_LOGI(TAG, "Fetching Noise server pubkey from https://%s:%s/key?v=%d", host, port,
-                 ML_CTRL_PROTOCOL_VER);
+                 ml_ctrl_protocol_ver(ml));
 
         const esp_tls_cfg_t cfg = {
             .crt_bundle_attach = esp_crt_bundle_attach,
@@ -401,7 +434,7 @@ static int fetch_server_pubkey(microlink_t *ml, const char *host, const char *po
             "User-Agent: microlink\r\n"
             "Connection: close\r\n"
             "\r\n",
-            ML_CTRL_PROTOCOL_VER, host_hdr);
+            ml_ctrl_protocol_ver(ml), host_hdr);
         if (req_len <= 0 || req_len >= (int)sizeof(req)) {
             ESP_LOGE(TAG, "fetch_server_pubkey: request snprintf overflow");
             esp_tls_conn_destroy(tls);
@@ -451,7 +484,7 @@ static int fetch_server_pubkey(microlink_t *ml, const char *host, const char *po
     int rc = -1;
 
     ESP_LOGI(TAG, "Fetching Noise server pubkey from http://%s:%s/key?v=%d", host, port,
-             ML_CTRL_PROTOCOL_VER);
+             ml_ctrl_protocol_ver(ml));
 
     if (ml_getaddrinfo(host, port, &hints, &res) != 0 || !res) {
         ESP_LOGE(TAG, "fetch_server_pubkey: DNS resolve failed for %s", host);
@@ -483,7 +516,7 @@ static int fetch_server_pubkey(microlink_t *ml, const char *host, const char *po
         "User-Agent: microlink\r\n"
         "Connection: close\r\n"
         "\r\n",
-        ML_CTRL_PROTOCOL_VER, (ml->ctrl_host_hdr[0]) ? ml->ctrl_host_hdr : host);
+        ml_ctrl_protocol_ver(ml), (ml->ctrl_host_hdr[0]) ? ml->ctrl_host_hdr : host);
     if (req_len <= 0 || req_len >= (int)sizeof(req)) goto out;
 
     if (ml_send(sock, (uint8_t *)req, req_len, 0) != req_len) {
@@ -940,7 +973,8 @@ static int do_noise_handshake(microlink_t *ml, ml_noise_state_t *noise) {
      * static public key (NULL = hardcoded Tailscale SaaS server key). */
     ml_noise_init(noise,
                    ml->machine_private_key, ml->machine_public_key,
-                   server_pubkey);
+                   server_pubkey,
+                  (uint16_t)ml_ctrl_protocol_ver(ml));
 
     /* Build Noise message 1 (101 bytes) */
     uint8_t msg1[128];
@@ -1412,7 +1446,7 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
     cJSON *root = cJSON_CreateObject();
     if (!root) return -1;
 
-    cJSON_AddNumberToObject(root, "Version", ML_CTRL_PROTOCOL_VER);
+    cJSON_AddNumberToObject(root, "Version", ml_ctrl_protocol_ver(ml));
 
     /* NodeKey: "nodekey:" + hex(wg_public_key) */
     char key_hex[65];
@@ -1691,14 +1725,32 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
         cJSON *exp_j = cJSON_GetObjectItem(resp_json, "NodeKeyExpired");
         if (exp_j && cJSON_IsTrue(exp_j)) {
             /* The reference regenerates the node key and re-registers
-             * automatically here (direct.go:890-897 returns regen=true). We do
-             * not implement automatic regeneration, so this is fatal and needs
-             * operator action - a microlink divergence, not reference behaviour. */
-            ESP_LOGE(TAG, "RegisterResponse.NodeKeyExpired - this node key is no "
-                          "longer accepted. microlink does not regenerate keys "
-                          "automatically: run microlink_factory_reset + reboot.");
+             * (direct.go, regen=true). Same here: the auth key from the config
+             * is still at hand, so the new key is registered with it on the
+             * next attempt. A reusable key, or a single-use key that is still
+             * unused, gets the device back; an exhausted one fails that
+             * attempt with RegisterResponse.Error, which is the right message
+             * then. This used to be fatal ("run factory reset"), and the same
+             * expired key was offered again on every retry. The key is only
+             * replaced here, on the control plane's own word. */
             cJSON_Delete(resp_json);
-            return -1;
+            if (ml->restart_requested) return -1;   /* already replaced, the restart is pending */
+            ml_rotate_node_key(ml);
+            ml->key_expired = false;
+            ml->key_expiry_epoch = 0;
+            if (ml->wg_netif != NULL) {
+                /* The WireGuard interface and the relay session hold the old
+                 * key and cannot be re-keyed in place: the application
+                 * restarts the instance, which then loads the new key. */
+                ESP_LOGW(TAG, "RegisterResponse.NodeKeyExpired - the node key expired; "
+                              "a new one is saved, the instance has to be restarted");
+                ml->restart_requested = true;
+                if (ml->restart_cb) ml->restart_cb(ml, ml->restart_cb_data);
+                return -1;
+            }
+            ESP_LOGW(TAG, "RegisterResponse.NodeKeyExpired - the node key expired; "
+                          "registering a new one with the auth key");
+            return -1;   /* -> COORD_RECONNECTING -> register again */
         }
 
         cJSON *url_j = cJSON_GetObjectItem(resp_json, "AuthURL");
@@ -2032,6 +2084,8 @@ static void parse_peers_from_map_response(microlink_t *ml, cJSON *root, bool pee
             update->online = cJSON_IsTrue(online_item);
         }
 
+        parse_peer_cap(peer, update, true);
+
         /* AllowedIPs — Tailscale's control plane lists every prefix the peer
          * is authorised to claim. We pick three categories out of it:
          *   - "0.0.0.0/0"          → peer offers exit-node (admin-approved)
@@ -2198,6 +2252,8 @@ check_removed:
                 update->online = cJSON_IsTrue(online_item);
             }
 
+            parse_peer_cap(patch, update, false);
+
             ESP_LOGI(TAG, "  Patch: NodeID=%llu eps=%d derp=%d online=%s",
                      (unsigned long long)update->node_id, update->endpoint_count,
                      update->derp_region,
@@ -2313,6 +2369,71 @@ static int add_endpoints_to_json(microlink_t *ml, cJSON *root) {
         ESP_LOGI(TAG, "MapRequest includes %d endpoint(s)", count);
     }
     return count;
+}
+
+/* ISO 8601 "YYYY-MM-DDTHH:MM:SS[.frac]Z" -> Unix epoch seconds (no leap
+ * seconds). Range-checked: the arithmetic loops over the years and indexes a
+ * month table with these values. A key that does not expire is sent as year
+ * 1, which is out of range: false. */
+static bool iso8601_to_epoch(const char *str, int64_t *out) {
+    int yr, mo, dy, hr, mn, sc;
+    if (!str || sscanf(str, "%d-%d-%dT%d:%d:%d", &yr, &mo, &dy, &hr, &mn, &sc) < 6) return false;
+    if (yr < 1970 || yr > 2200 || mo < 1 || mo > 12 || dy < 1 || dy > 31 ||
+        hr < 0 || hr > 23 || mn < 0 || mn > 59 || sc < 0 || sc > 60) return false;
+    int64_t days = 0;
+    for (int y = 1970; y < yr; y++)
+        days += (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)) ? 366 : 365;
+    static const int mdays[] = {0,31,28,31,30,31,30,31,31,30,31,30,31};
+    for (int m = 1; m < mo; m++) {
+        days += mdays[m];
+        if (m == 2 && (yr % 4 == 0 && (yr % 100 != 0 || yr % 400 == 0))) days++;
+    }
+    days += dy - 1;
+    *out = days * 86400 + hr * 3600 + mn * 60 + sc;
+    return true;
+}
+
+/* The control plane's clock, advanced from the last ControlTime received; 0 if none yet. */
+static int64_t control_now(const microlink_t *ml) {
+    if (ml->control_time_epoch == 0) return 0;
+    return ml->control_time_epoch + (int64_t)((ml_get_time_ms() - ml->control_time_rx_ms) / 1000);
+}
+
+/* Has our node key expired: the control plane said so (Node.Expired), or
+ * KeyExpiry has passed by the control plane's clock. The reference client
+ * computes it the same way; the flag is not pushed when the time passes. */
+static bool node_key_expired_now(const microlink_t *ml) {
+    int64_t cnow = control_now(ml);
+    return ml->key_expired || (ml->key_expiry_epoch > 0 && cnow > 0 && cnow >= ml->key_expiry_epoch);
+}
+
+/* MapResponse.ControlTime and our Node's KeyExpiry / Expired, from the
+ * initial map and from stream updates alike (an expiry set through the admin
+ * console arrives on the stream). */
+static void self_node_expiry(microlink_t *ml, cJSON *resp, cJSON *node) {
+    int64_t epoch;
+    cJSON *ct = cJSON_GetObjectItem(resp, "ControlTime");
+    if (ct && cJSON_IsString(ct) && iso8601_to_epoch(ct->valuestring, &epoch)) {
+        ml->control_time_epoch = epoch;
+        ml->control_time_rx_ms = ml_get_time_ms();
+    }
+    if (!node) return;
+    /* Node is always sent whole, and a key without expiry has no KeyExpiry
+     * field at all (omitzero), or year 1: both mean 0. Keeping the old value
+     * when the field is missing made a node that had been expired and then
+     * authorised again register once a minute for ever. */
+    cJSON *key_expiry = cJSON_GetObjectItem(node, "KeyExpiry");
+    const char *ks = (key_expiry && cJSON_IsString(key_expiry)) ? key_expiry->valuestring : NULL;
+    if (!iso8601_to_epoch(ks, &epoch)) epoch = 0;   /* no expiry */
+    if (epoch != ml->key_expiry_epoch) {
+        ml->key_expiry_epoch = epoch;
+        ESP_LOGI(TAG, "Key expiry: %s (epoch %lld, control clock %lld)", ks ? ks : "none",
+                 (long long)epoch, (long long)control_now(ml));
+    }
+    cJSON *expired = cJSON_GetObjectItem(node, "Expired");
+    bool flag = expired && cJSON_IsTrue(expired);
+    if (flag && !ml->key_expired) ESP_LOGW(TAG, "Node key is EXPIRED (Node.Expired)");
+    ml->key_expired = flag;
 }
 
 /* Parse the DERPMap (regions + nodes) out of a MapResponse and refresh the
@@ -2582,7 +2703,7 @@ static int do_map_exchange(microlink_t *ml, ml_noise_state_t *noise, bool send_r
     cJSON *root = cJSON_CreateObject();
     if (!root) return -1;
 
-    cJSON_AddNumberToObject(root, "Version", ML_CTRL_PROTOCOL_VER);
+    cJSON_AddNumberToObject(root, "Version", ml_ctrl_protocol_ver(ml));
 
     char key_hex[65];
     char key_str[80];
@@ -3017,45 +3138,8 @@ static int do_map_exchange(microlink_t *ml, ml_noise_state_t *noise, bool send_r
                 ESP_LOGI(TAG, "Our WG pubkey (local):  nodekey:%.32s...", our_hex);
             }
 
-            /* Parse KeyExpiry (ISO 8601: "YYYY-MM-DDTHH:MM:SSZ") */
-            cJSON *key_expiry = cJSON_GetObjectItem(node, "KeyExpiry");
-            if (key_expiry && key_expiry->valuestring) {
-                int yr, mo, dy, hr, mn, sc;
-                /* Range-checked: the epoch arithmetic below loops over the years
-                 * and indexes a month table with these values. A key that does
-                 * not expire is sent as year 1, which is out of range and
-                 * leaves 0 = no expiry (it used to come out negative). */
-                ml->key_expiry_epoch = 0;
-                if (sscanf(key_expiry->valuestring, "%d-%d-%dT%d:%d:%d",
-                           &yr, &mo, &dy, &hr, &mn, &sc) >= 6 &&
-                    yr >= 1970 && yr <= 2200 && mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31 &&
-                    hr >= 0 && hr <= 23 && mn >= 0 && mn <= 59 && sc >= 0 && sc <= 60) {
-                    /* Simple epoch calculation (approximate, no leap second) */
-                    /* Days from year 1970 */
-                    int64_t days = 0;
-                    for (int y = 1970; y < yr; y++) {
-                        days += (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)) ? 366 : 365;
-                    }
-                    static const int mdays[] = {0,31,28,31,30,31,30,31,31,30,31,30,31};
-                    for (int m = 1; m < mo; m++) {
-                        days += mdays[m];
-                        if (m == 2 && (yr % 4 == 0 && (yr % 100 != 0 || yr % 400 == 0))) days++;
-                    }
-                    days += dy - 1;
-                    ml->key_expiry_epoch = days * 86400 + hr * 3600 + mn * 60 + sc;
-                    ESP_LOGI(TAG, "Key expiry: %s (epoch: %lld)", key_expiry->valuestring,
-                             (long long)ml->key_expiry_epoch);
-                }
-            }
-
-            /* Check Expired flag */
-            cJSON *expired = cJSON_GetObjectItem(node, "Expired");
-            if (expired && cJSON_IsTrue(expired)) {
-                ml->key_expired = true;
-                ESP_LOGW(TAG, "Node key is EXPIRED — re-registration needed");
-            } else {
-                ml->key_expired = false;
-            }
+            /* ControlTime, KeyExpiry and the Expired flag */
+            self_node_expiry(ml, map_json, node);
         }
     }
 
@@ -3088,7 +3172,7 @@ static int do_start_long_poll(microlink_t *ml, ml_noise_state_t *noise) {
     cJSON *root = cJSON_CreateObject();
     if (!root) return -1;
 
-    cJSON_AddNumberToObject(root, "Version", ML_CTRL_PROTOCOL_VER);
+    cJSON_AddNumberToObject(root, "Version", ml_ctrl_protocol_ver(ml));
 
     char key_hex[65], key_str[80];
     bytes_to_hex(ml->wg_public_key, 32, key_hex);
@@ -3171,7 +3255,7 @@ static int do_send_endpoint_update(microlink_t *ml, ml_noise_state_t *noise) {
     cJSON *root = cJSON_CreateObject();
     if (!root) return -1;
 
-    cJSON_AddNumberToObject(root, "Version", ML_CTRL_PROTOCOL_VER);
+    cJSON_AddNumberToObject(root, "Version", ml_ctrl_protocol_ver(ml));
 
     char key_hex[65], key_str[80];
     bytes_to_hex(ml->wg_public_key, 32, key_hex);
@@ -3272,6 +3356,7 @@ static void apply_long_poll_map(microlink_t *ml, cJSON *update_json) {
 
     /* Update VPN IP if present */
     cJSON *node = cJSON_GetObjectItem(update_json, "Node");
+    self_node_expiry(ml, update_json, node);
     if (node) {
         cJSON *addresses = cJSON_GetObjectItem(node, "Addresses");
         if (addresses && cJSON_GetArraySize(addresses) > 0) {
@@ -3641,7 +3726,7 @@ void ml_coord_task(void *arg) {
         if (wb & ML_EVT_SHUTDOWN_REQUEST) {
             ESP_LOGI(TAG, "Shutdown requested before WiFi, exiting");
             ml_task_exiting(ml);
-            vTaskDelete(NULL);
+            ml_task_delete_self();
             return;
         }
     }
@@ -3683,6 +3768,11 @@ void ml_coord_task(void *arg) {
             /* Pre-resolve STUN servers (cached, only resolves once) */
             ml_stun_resolve_servers(ml);
             /* Reset retry state for fresh probe sequence */
+            /* A (re)connect may be on another network: judge its NAT again. Until
+             * then MappingVariesByDestIP is left out of the netinfo. */
+            ml->stun_nat_checked = false;
+            ml->stun_nat_tries = 0;
+            ml->stun_public_src = 0;
             ml->stun_retry_count = 1;  /* First probe counts as attempt 1 */
             ml->stun_using_fallback = false;
             ml->stun_last_probe_ms = ml_get_time_ms();
@@ -3901,36 +3991,54 @@ void ml_coord_task(void *arg) {
                     /* Try IPv4 parse first */
                     if (ml_stun_parse_response(stun_pkt.data, stun_pkt.len,
                                                 &pub_ip, &pub_port)) {
-                        if (ml->stun_public_ip == 0) {
-                            /* First STUN result (primary server) */
-                            ml->stun_public_ip = pub_ip;
-                            ml->stun_public_port = pub_port;
-                            ml->stun_retry_count = 0;
-                            /* Send probe to fallback for symmetric NAT check */
-                            if (!ml->stun_nat_checked && ml->stun_fallback_ip) {
-                                ml_stun_send_probe_to(ml, ml->stun_fallback_ip,
-                                                       ML_STUN_FALLBACK_PORT);
-                                ESP_LOGI(TAG, "Sent STUN to fallback for NAT type detection");
-                            }
-                        } else if (!ml->stun_nat_checked) {
-                            /* Second STUN result (fallback) — compare ports */
+                        /* Which server answered decides what the answer means. The
+                         * mapping varies if two different servers saw two different
+                         * ports. Taking "the second answer" for the other server's
+                         * was wrong whenever that probe was lost or the first server
+                         * answered twice: same server, same port, and a symmetric NAT
+                         * was reported as a cone. */
+                        uint32_t src = stun_pkt.src_ip;
+                        bool other_server = ml->stun_public_ip != 0 && ml->stun_public_src != 0 &&
+                                            src != 0 && src != ml->stun_public_src;
+                        if (other_server && !ml->stun_nat_checked) {
                             ml->stun_secondary_port = pub_port;
                             ml->stun_nat_checked = true;
-                            if (ml->stun_public_port != pub_port) {
-                                ml->nat_mapping_varies = true;
+                            ml->nat_mapping_varies = ml->stun_public_port != pub_port;
+                            if (ml->nat_mapping_varies) {
                                 ESP_LOGW(TAG, "Symmetric NAT detected: port %u vs %u "
                                          "(direct connections unlikely)",
                                          ml->stun_public_port, pub_port);
                             } else {
-                                ml->nat_mapping_varies = false;
                                 ESP_LOGI(TAG, "Cone NAT: port %u consistent "
                                          "(direct connections possible)", pub_port);
                             }
-                        } else {
-                            /* Periodic re-probe — update primary result */
+                        }
+                        /* The fallback's answer to the NAT check is not our endpoint
+                         * while the primary serves; every other answer is. */
+                        bool check_only = other_server && src == ml->stun_fallback_ip &&
+                                          !ml->stun_using_fallback;
+                        if (!check_only) {
+                            /* Another public address without a reconnect (the uplink's
+                             * WAN changed): the old verdict is about the old path. */
+                            if (!other_server && ml->stun_public_ip != 0 && ml->stun_public_ip != pub_ip) {
+                                ml->stun_nat_checked = false;
+                                ml->stun_nat_tries = 0;
+                            }
                             ml->stun_public_ip = pub_ip;
                             ml->stun_public_port = pub_port;
+                            ml->stun_public_src = src;
                             ml->stun_retry_count = 0;
+                            /* Ask the fallback too, until it has answered once. The
+                             * probe is a single datagram, so it is repeated with the
+                             * periodic re-probes, a few times at most. */
+                            if (!ml->stun_nat_checked && ml->stun_fallback_ip &&
+                                src != ml->stun_fallback_ip &&
+                                ml->stun_nat_tries < ML_STUN_NAT_CHECK_TRIES) {
+                                ml->stun_nat_tries++;
+                                ml_stun_send_probe_to(ml, ml->stun_fallback_ip,
+                                                       ML_STUN_FALLBACK_PORT);
+                                ESP_LOGI(TAG, "Sent STUN to fallback for NAT type detection");
+                            }
                         }
                         parsed = true;
                     }
@@ -4045,25 +4153,23 @@ void ml_coord_task(void *arg) {
                     last_derp_keepalive_ms = now;
                 }
 
-                /* Key expiry check (every 60s) — re-register if expired */
-                if (ml->key_expiry_epoch > 0 || ml->key_expired) {
-                    static uint64_t last_expiry_check_ms = 0;
-                    if (now - last_expiry_check_ms > 60000) {
-                        last_expiry_check_ms = now;
-                        if (ml->key_expired) {
-                            if (ml->config.auth_key) {
-                                ESP_LOGW(TAG, "Key expired, re-registering with auth_key...");
-                                state = COORD_RECONNECTING;
-                                break;
-                            } else {
-                                ESP_LOGE(TAG, "Key expired but no auth_key — manual re-provisioning needed!");
-                            }
-                        }
-                        /* Warn 1 hour before expiry (rough uptime-based check) */
-                        /* Note: key_expiry_epoch is absolute Unix time, we compare with
-                         * approximate boot-relative time. For accurate check we'd need
-                         * SNTP, but this catches the Expired flag from the server. */
+                /* Key expiry: noticed from the Expired flag or from KeyExpiry
+                 * against the control plane's clock, and answered with a
+                 * re-registration (at most once a minute). The control plane
+                 * then either accepts it or reports NodeKeyExpired, and only
+                 * that replaces the key. Without this the instance sat
+                 * "connected" with its peers already gone until the control
+                 * plane dropped the map session. */
+                if (!ml->restart_requested && node_key_expired_now(ml) &&
+                    (ml->expiry_reregister_ms == 0 || now - ml->expiry_reregister_ms > 60000)) {
+                    ml->expiry_reregister_ms = now;
+                    if (ml->config.auth_key) {
+                        ESP_LOGW(TAG, "Node key expired (%s) - registering again",
+                                 ml->key_expired ? "Node.Expired" : "KeyExpiry reached by the control clock");
+                        state = COORD_RECONNECTING;
+                        break;
                     }
+                    ESP_LOGE(TAG, "Node key expired and no auth key is configured - re-provisioning needed");
                 }
 
                 /* Send HTTP/2 PING every t_ctrl_ping_interval_ms (default 5 s).
@@ -4160,5 +4266,5 @@ void ml_coord_task(void *arg) {
 
     ESP_LOGI(TAG, "Coord task exiting");
     ml_task_exiting(ml);
-    vTaskDelete(NULL);
+    ml_task_delete_self();
 }

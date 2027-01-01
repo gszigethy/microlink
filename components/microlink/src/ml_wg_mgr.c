@@ -70,6 +70,32 @@ static void wg_tcpip_sync(void (*fn)(void *), void *arg)
     if (e != ESP_OK) ESP_LOGE(TAG, "esp_netif_tcpip_exec failed: %s", esp_err_to_name(e));
 }
 
+/* The handshake kind for a peer, from what the netmap says about it and from the
+ * switch (tailscale: peer.Cap() >= 152 && !peer.HasCap(DisableHybridHandshakes)). */
+static bool ml_peer_wants_hybrid(const microlink_t *ml, const ml_peer_t *p)
+{
+    return ml->config.pq_hybrid_enabled && (p->cap >= ML_CAP_HYBRID_HANDSHAKE) && !p->no_hybrid;
+}
+
+struct wg_set_hybrid_call { struct netif *netif; u8_t index; bool hybrid; };
+static void wg_set_hybrid_cb(void *arg)
+{
+    struct wg_set_hybrid_call *c = (struct wg_set_hybrid_call *)arg;
+    wireguardif_set_peer_hybrid(c->netif, c->index, c->hybrid);
+}
+
+/* Give the peer's handshake kind to the WireGuard layer, when it differs from what that
+ * layer has. Serialised through the TCPIP task like the other peer changes. */
+static void ml_peer_push_hybrid(microlink_t *ml, ml_peer_t *p)
+{
+    if (!ml->wg_netif || p->wg_peer_index < 0) return;
+    struct wireguard_device *dev = wireguardif_device((struct netif *)ml->wg_netif);
+    if (dev && p->wg_peer_index < WIREGUARD_MAX_PEERS && dev->peers[p->wg_peer_index].valid &&
+        dev->peers[p->wg_peer_index].hybrid == p->hybrid) return;
+    struct wg_set_hybrid_call c = { (struct netif *)ml->wg_netif, (u8_t)p->wg_peer_index, p->hybrid };
+    wg_tcpip_sync(wg_set_hybrid_cb, &c);
+}
+
 /* udp_sendto on the raw WG output PCB from any task.
  *
  * Without lwIP core locking a raw-API call is only safe on the TCPIP thread.
@@ -154,13 +180,16 @@ static void wg_netif_take_down_cb(void *ctx)
 /* Same TCPIP-context rule applies to udp_new() and any UDP-PCB field writes.
  * Allocate the WG output PCB (and stamp its local_port + tos) on the lwIP
  * thread so the asserts in udp.c don't fire on ESP-IDF v5.5+. */
+static uint16_t s_wg_local_port = 51820;   /* source port of WG output = port of the DISCO socket */
 static void wg_udp_pcb_create_cb(void *ctx)
 {
     struct udp_pcb **out = (struct udp_pcb **)ctx;
-    struct udp_pcb *pcb = udp_new();
+    /* Kept across VPN restarts: only the source port is set again then (it
+     * changes when the bind had to fall back to an ephemeral port). */
+    struct udp_pcb *pcb = *out ? *out : udp_new();
     if (pcb) {
         /* Source port matches the DISCO socket; tos=0xB8 = DSCP 46 (EF) */
-        pcb->local_port = 51820;
+        pcb->local_port = s_wg_local_port;
         pcb->tos = 0xB8;
     }
     *out = pcb;
@@ -537,7 +566,7 @@ static esp_err_t wg_init_interface(microlink_t *ml) {
     /* Prepare init data */
     struct wireguardif_init_data wg_init = {0};
     wg_init.private_key = privkey_b64;
-    wg_init.listen_port = 51820;
+    wg_init.listen_port = ml->disco_local_port ? ml->disco_local_port : 51820;
     wg_init.bind_netif = NULL;
 
     /* Disable internal socket binding (we use magicsock mode) */
@@ -577,15 +606,14 @@ static esp_err_t wg_init_interface(microlink_t *ml) {
     wg_tcpip_sync(wg_netif_bring_up_cb, netif);
 
     /* Create raw UDP PCB for WG output (avoids BSD sendto deadlock on TCPIP
-     * thread).  Bind to port 51820 to match the DISCO socket source port.
+     * thread).  Its source port is that of the DISCO socket.
      * The existing BSD disco_sock4 is only used from the wg_mgr task for
      * DISCO/STUN; this raw PCB is used from the TCPIP thread for WG output. */
-    if (!s_wg_output_pcb) {
-        /* Allocate + configure on tcpip_thread (see wg_udp_pcb_create_cb above).
-         * Avoiding udp_bind keeps WG responses on the DISCO BSD socket;
-         * udp_sendto only needs local_port set on the PCB. */
-        wg_tcpip_sync(wg_udp_pcb_create_cb, &s_wg_output_pcb);
-    }
+    s_wg_local_port = ml->disco_local_port ? ml->disco_local_port : 51820;
+    /* Allocate (first start) + configure on tcpip_thread (see
+     * wg_udp_pcb_create_cb above). Avoiding udp_bind keeps WG responses on the
+     * DISCO BSD socket; udp_sendto only needs local_port set on the PCB. */
+    wg_tcpip_sync(wg_udp_pcb_create_cb, &s_wg_output_pcb);
 
     /* Register output callbacks for magicsock mode */
     wireguardif_set_derp_output(netif, wg_derp_output_cb, ml);
@@ -613,7 +641,7 @@ static esp_err_t wg_init_interface(microlink_t *ml) {
 
     /* Verify WG device public key matches our expected key */
     {
-        struct wireguard_device *dev = (struct wireguard_device *)netif->state;
+        struct wireguard_device *dev = wireguardif_device(netif);
         if (dev) {
             bool match = (memcmp(dev->public_key, ml->wg_public_key, 32) == 0);
             ESP_LOGI(TAG, "WG device pubkey: %02x%02x%02x%02x... %s ml->wg_public_key",
@@ -1027,8 +1055,71 @@ static int evict_offline_peer(microlink_t *ml, const ml_peer_update_t *update) {
  * Tailscale SaaS sends it). process_peer_add() then offers the slot to a
  * parked online peer. */
 static bool s_peer_went_offline;
-static int  s_list_parked_n;    /* list entries parked for want of a slot */
+static int  s_list_parked_n;    /* list entries newly parked for want of a slot */
 static bool s_list_open;        /* defined with the held-back adds below */
+
+static bool peer_is_exit_node(const microlink_t *ml, const ml_peer_t *p) {
+    return ml->config.exit_node_ip != 0 && p->vpn_ip == ml->config.exit_node_ip &&
+           p->is_exit_node;
+}
+
+struct allowed_ips_call {
+    struct netif *netif;
+    u8_t idx;
+    int count, stored;
+    bool changed;
+    struct wireguardif_range list[2 + MICROLINK_MAX_PEER_ROUTES];
+};
+
+static void set_allowed_ips_cb(void *arg) {
+    struct allowed_ips_call *c = (struct allowed_ips_call *)arg;
+    c->stored = wireguardif_set_allowed_ips(c->netif, c->idx, c->list, c->count, &c->changed);
+}
+
+static void range_set(struct wireguardif_range *r, uint32_t net_hbo, uint8_t plen) {
+    uint32_t mask_hbo = plen ? 0xFFFFFFFFUL << (32 - plen) : 0;
+    ip_addr_set_zero_ip4(&r->ip);
+    ip_addr_set_zero_ip4(&r->mask);
+    ip4_addr_set_u32(ip_2_ip4(&r->ip), lwip_htonl(net_hbo & mask_hbo));
+    ip4_addr_set_u32(ip_2_ip4(&r->mask), lwip_htonl(mask_hbo));
+}
+
+/* Give WireGuard the peer's allowed ranges as the netmap has them now. The
+ * route hook only picks the WG netif; wireguard-lwip then finds the peer by
+ * these ranges, and accepts a decrypted packet only from one of them. The
+ * whole list is replaced: ranges used to be added only, so a route the peer
+ * no longer advertised stayed until the next start. */
+static void sync_allowed_ips(microlink_t *ml, const ml_peer_t *p) {
+    struct allowed_ips_call *c = ml_psram_calloc(1, sizeof(*c));
+    if (!c) {
+        ESP_LOGW(TAG, "No memory for the allowed ranges of %s", p->hostname);
+        return;
+    }
+    c->netif = (struct netif *)ml->wg_netif;
+    c->idx = (u8_t)p->wg_peer_index;
+    range_set(&c->list[c->count++], p->vpn_ip, 32);
+    if (peer_is_exit_node(ml, p)) range_set(&c->list[c->count++], 0, 0);
+    for (int r = 0; r < p->subnet_route_count; r++) {
+        uint8_t plen = p->subnet_routes[r].prefix_len;
+        if (plen == 0 || plen > 32) continue;
+        range_set(&c->list[c->count++], p->subnet_routes[r].network, plen);
+    }
+    c->stored = -1;                     /* stays so if the call below could not run */
+    wg_tcpip_sync(set_allowed_ips_cb, c);
+    /* Runs for every peer of every full netmap: log a list once. */
+    if (c->changed && c->stored >= 0) {    /* also when a peer goes back to its own address only */
+        ESP_LOGI(TAG, "%s: %d allowed ranges%s", p->hostname, c->stored,
+                 peer_is_exit_node(ml, p) ? " (exit node)" : "");
+    }
+    for (int i = c->stored < 0 ? c->count : c->stored; i < c->count; i++) {
+        uint32_t net = lwip_ntohl(ip4_addr_get_u32(ip_2_ip4(&c->list[i].ip)));
+        char ip_str[16];
+        microlink_ip_to_str(net, ip_str);
+        ESP_LOG_LEVEL(c->changed ? ESP_LOG_WARN : ESP_LOG_DEBUG, TAG, "%s: route %s does not fit (ML_PEER_ALLOWED_IPS=%d), not reachable",
+                 p->hostname, ip_str, WIREGUARD_MAX_SRC_IPS);
+    }
+    free(c);
+}
 
 static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
     /* Peer allowlist filter: don't waste WG slots on non-allowed peers.
@@ -1179,6 +1270,10 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
     bool was_online = !new_slot && p->online;
     p->online = update->has_online ? update->online : true;
     if (was_online && !p->online) s_peer_went_offline = true;
+    /* Capability version: a full node always carries the current value. */
+    p->cap = update->has_cap ? update->cap : 0;
+    p->no_hybrid = update->has_capmap ? update->no_hybrid : false;
+    p->hybrid = ml_peer_wants_hybrid(ml, p);
     if (update->has_node_id) {
         p->node_id = update->node_id;
     }
@@ -1203,6 +1298,7 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
 
         wg_peer.public_key = peer_b64;
         wg_peer.preshared_key = NULL;
+        wg_peer.hybrid = p->hybrid;
 
         /* Allowed IP: PEER's VPN IP
          * wireguard-lwip uses allowed_ip for TWO purposes:
@@ -1239,9 +1335,15 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
 
         if (wg_err == ERR_OK && wg_peer_idx != WIREGUARDIF_INVALID_INDEX) {
             p->wg_peer_index = wg_peer_idx;
+            /* A peer the WireGuard layer already had keeps its settings in
+             * wireguardif_add_peer(); its handshake kind may have changed. */
+            ml_peer_push_hybrid(ml, p);
+            if (p->hybrid) {
+                ESP_LOGI(TAG, "Peer %s: hybrid (ML-KEM-768) handshake, cap=%u", p->hostname, (unsigned)p->cap);
+            }
 
             /* Verify the WG internal peer key matches what we passed */
-            struct wireguard_device *dev = (struct wireguard_device *)netif->state;
+            struct wireguard_device *dev = wireguardif_device(netif);
             if (dev && wg_peer_idx < WIREGUARD_MAX_PEERS) {
                 struct wireguard_peer *wp = &dev->peers[wg_peer_idx];
                 bool key_match = (memcmp(wp->public_key, p->public_key, 32) == 0);
@@ -1260,22 +1362,10 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
              * The WG session is established on-demand, matching Tailscale's model. */
             ESP_LOGI(TAG, "WG peer ready (passive), waiting for peer-initiated handshake");
 
-            /* Phase 1.5e — if this peer is the configured exit node, attach
-             * 0.0.0.0/0 to its allowed_source_ips so wireguard-lwip will
-             * deliver/accept internet-bound traffic via this tunnel. */
-            if (ml->config.exit_node_ip != 0 &&
-                p->vpn_ip == ml->config.exit_node_ip &&
-                p->is_exit_node) {
-                ip_addr_t any_ip, any_mask;
-                ip_addr_set_zero_ip4(&any_ip);
-                ip_addr_set_zero_ip4(&any_mask);
-                IP_SET_TYPE_VAL(any_ip, IPADDR_TYPE_V4);
-                IP_SET_TYPE_VAL(any_mask, IPADDR_TYPE_V4);
-                err_t r = wireguardif_add_allowed_ip(netif, wg_peer_idx,
-                                                      &any_ip, &any_mask);
-                ESP_LOGI(TAG, "Exit-node attach 0.0.0.0/0 for %s -> %d",
-                         p->hostname, (int)r);
+            /* The peer's address, 0.0.0.0/0 for the exit node, its routes. */
+            sync_allowed_ips(ml, p);
 
+            if (peer_is_exit_node(ml, p)) {
                 /* Don't wait for the 30s DERP-only fallback timer or for the
                  * peer to send us an INITIATION first. The exit node is the
                  * one peer we positively need a session with on boot, and
@@ -1287,35 +1377,6 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
                 ESP_LOGW(TAG, "Exit-node DERP handshake init -> %s", p->hostname);
             }
 
-            /* Accept-routes companion: attach any subnet routes the peer
-             * advertises to its WG allowed_ips so the WG layer accepts
-             * incoming packets with source in those CIDRs and (more
-             * importantly) emits outgoing packets to those CIDRs over this
-             * peer's tunnel. The project-side route hook only chooses the
-             * WG netif as the egress — wireguard-lwip then picks the
-             * matching peer using allowed_ips. Without this, the hook
-             * would route to WG and WG would drop the packet because no
-             * peer claims that prefix. */
-            for (int r = 0; r < p->subnet_route_count; r++) {
-                uint8_t plen = p->subnet_routes[r].prefix_len;
-                if (plen == 0 || plen > 32) continue;
-                uint32_t mask_hbo = (plen == 32) ? 0xFFFFFFFFUL
-                                                 : (0xFFFFFFFFUL << (32 - plen));
-                ip_addr_t net_ip, net_mask;
-                IP_SET_TYPE_VAL(net_ip, IPADDR_TYPE_V4);
-                IP_SET_TYPE_VAL(net_mask, IPADDR_TYPE_V4);
-                ip4_addr_set_u32(ip_2_ip4(&net_ip),
-                                 lwip_htonl(p->subnet_routes[r].network));
-                ip4_addr_set_u32(ip_2_ip4(&net_mask), lwip_htonl(mask_hbo));
-                err_t er = wireguardif_add_allowed_ip(netif, wg_peer_idx,
-                                                      &net_ip, &net_mask);
-                ESP_LOGI(TAG, "Subnet-route attach %lu.%lu.%lu.%lu/%u -> %s = %d",
-                         (unsigned long)((p->subnet_routes[r].network >> 24) & 0xFF),
-                         (unsigned long)((p->subnet_routes[r].network >> 16) & 0xFF),
-                         (unsigned long)((p->subnet_routes[r].network >> 8)  & 0xFF),
-                         (unsigned long)( p->subnet_routes[r].network        & 0xFF),
-                         plen, p->hostname, (int)er);
-            }
         } else {
             ESP_LOGW(TAG, "wireguardif_add_peer failed: %d", wg_err);
             p->wg_peer_index = -1;
@@ -1379,8 +1440,10 @@ static int process_peer_add(microlink_t *ml, const ml_peer_update_t *update, boo
     s_peer_went_offline = false;
     int r = add_peer(ml, update);
     if (r == -2) {
+        /* Every full netmap names the parked peers again: only a peer that
+         * was not parked before counts for the summary line. */
+        if (listed && parked_find(update) < 0) s_list_parked_n++;
         park_update(update, listed);
-        if (listed) s_list_parked_n++;
     }
     /* Got a slot, or the allowlist refuses it: either way not parked. A
      * refused peer is no route of this router; a new entry that the
@@ -1518,7 +1581,7 @@ static bool admit_parked_online(microlink_t *ml) {
  * be had; an evicted peer is parked offline, so it is not picked again. */
 static void admit_all_parked(microlink_t *ml) {
     if (s_list_parked_n > 0) {
-        ESP_LOGI(TAG, "Peer list: %d peer(s) parked, table full (%d slots)",
+        ESP_LOGI(TAG, "Peer list: %d peer(s) newly parked, table full (%d slots)",
                  s_list_parked_n, ml->config.max_peers);
         s_list_parked_n = 0;
     }
@@ -1709,6 +1772,14 @@ static void process_peer_updates(microlink_t *ml) {
                     if (update->has_online) {
                         p->online = update->online;
                     }
+                    if (update->has_cap) p->cap = update->cap;
+                    if (update->has_capmap) p->no_hybrid = update->no_hybrid;
+                    if (ml_peer_wants_hybrid(ml, p) != p->hybrid) {
+                        p->hybrid = !p->hybrid;
+                        ESP_LOGI(TAG, "Peer %s: handshake kind -> %s (cap=%u)", p->hostname,
+                                 p->hybrid ? "hybrid" : "classical", (unsigned)p->cap);
+                        ml_peer_push_hybrid(ml, p);
+                    }
                     ESP_LOGI(TAG, "Peer patched: %s (NodeID=%llu eps=%d derp=%d online=%d)",
                              p->hostname, (unsigned long long)p->node_id,
                              p->endpoint_count, p->derp_region, p->online);
@@ -1735,8 +1806,9 @@ static void process_peer_updates(microlink_t *ml) {
                                 ESP_LOGI(TAG, "Parked peer %s is online again — added",
                                          u->hostname);
                             } else {
-                                ESP_LOGD(TAG, "Parked peer %s is online again — %s, stays parked",
-                                         u->hostname, res == -1 ? "refused" : "no slot");
+                                ESP_LOGD(TAG, "Parked peer %s is online again — %s", u->hostname,
+                                         res == -1 ? "refused by the allowlist, unparked"
+                                                   : "no slot, stays parked");
                             }
                             free(u);
                         }
@@ -1757,10 +1829,16 @@ static void process_peer_updates(microlink_t *ml) {
     /* A hard cap from BEGIN as well, should the list's own entries keep
      * trickling in. */
     uint64_t now_ms = ml_get_time_ms();
-    if (s_list_open && (now_ms - s_list_open_ms > ML_LIST_END_TIMEOUT_MS ||
-                        now_ms - s_list_begin_ms > ML_LIST_MAX_OPEN_MS)) {
-        ESP_LOGW(TAG, "Peer list end not received (%d ms quiet / %d ms open) — closing the list",
-                 ML_LIST_END_TIMEOUT_MS, ML_LIST_MAX_OPEN_MS);
+    bool list_quiet = s_list_open && now_ms - s_list_open_ms > ML_LIST_END_TIMEOUT_MS;
+    bool list_capped = s_list_open && now_ms - s_list_begin_ms > ML_LIST_MAX_OPEN_MS;
+    if (list_quiet || list_capped) {
+        if (list_quiet) {
+            ESP_LOGW(TAG, "Peer list end not received (no entry for %d ms) — closing the list",
+                     ML_LIST_END_TIMEOUT_MS);
+        } else {
+            ESP_LOGW(TAG, "Peer list still open after %d ms, entries keep coming — closing the list",
+                     ML_LIST_MAX_OPEN_MS);
+        }
         s_closed_list_seq = s_list_seq;
         s_closed_list_auth = s_list_authoritative;
         s_list_open = false;
@@ -2152,7 +2230,7 @@ static void process_disco_pong(microlink_t *ml, const ml_rx_packet_t *pkt,
                          * Only force a fresh handshake when the encrypted
                          * data path is ALSO stale (no RX in 5+ s) — at that
                          * point the keypair may genuinely be out of sync. */
-                        struct wireguard_device *dev = (struct wireguard_device *)netif->state;
+                        struct wireguard_device *dev = wireguardif_device(netif);
                         uint32_t last_rx_age_ms = 0xFFFFFFFF;
                         if (dev && p->wg_peer_index < WIREGUARD_MAX_PEERS) {
                             struct wireguard_peer *wp = &dev->peers[p->wg_peer_index];
@@ -2219,7 +2297,7 @@ static void process_disco_pong(microlink_t *ml, const ml_rx_packet_t *pkt,
                                                      &ep_ip, pkt->src_port);
                         wireguardif_connect(netif, (u8_t)p->wg_peer_index);
                         {
-                            struct wireguard_device *dev = (struct wireguard_device *)netif->state;
+                            struct wireguard_device *dev = wireguardif_device(netif);
                             if (dev && p->wg_peer_index < WIREGUARD_MAX_PEERS) {
                                 dev->peers[p->wg_peer_index].active = false;
                             }
@@ -2489,7 +2567,7 @@ static void process_wg_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
     }
 
     struct netif *netif = (struct netif *)ml->wg_netif;
-    void *device = netif->state;
+    void *device = wireguardif_device(netif);
     if (!device) {
         free(pkt->data);
         return;
@@ -2700,7 +2778,7 @@ bool ml_wg_mgr_peer_is_up(microlink_t *ml, uint32_t vpn_ip) {
     bool up = wireguardif_peer_is_up(netif, (u8_t)p->wg_peer_index, &cur_ip, &cur_port) == ERR_OK;
     if (up) {
         /* Verify WG internal peer key matches our DISCO peer */
-        struct wireguard_device *dev = (struct wireguard_device *)netif->state;
+        struct wireguard_device *dev = wireguardif_device(netif);
         if (dev && p->wg_peer_index < WIREGUARD_MAX_PEERS) {
             struct wireguard_peer *wp = &dev->peers[p->wg_peer_index];
             bool key_match = (memcmp(wp->public_key, p->public_key, 32) == 0);
@@ -2757,7 +2835,7 @@ static struct wireguard_peer *ml_wg_peer(microlink_t *ml, const ml_peer_t *p) {
         return NULL;
     }
     struct wireguard_device *dev =
-        (struct wireguard_device *)((struct netif *)ml->wg_netif)->state;
+        wireguardif_device((struct netif *)ml->wg_netif);
     return dev ? &dev->peers[p->wg_peer_index] : NULL;
 }
 
@@ -3060,7 +3138,7 @@ static void disco_periodic_probes(microlink_t *ml) {
 static void dump_wg_state_snapshot(microlink_t *ml) {
     if (!ml || !ml->wg_netif) return;
     struct netif *netif = (struct netif *)ml->wg_netif;
-    struct wireguard_device *dev = (struct wireguard_device *)netif->state;
+    struct wireguard_device *dev = wireguardif_device(netif);
     if (!dev) return;
 
     uint64_t now_ms = ml_get_time_ms();
@@ -3146,6 +3224,9 @@ void ml_wg_mgr_task(void *arg) {
     for (int i = 0; i < s_deferred_count; i++) free(s_deferred[i]);
     s_deferred_count = 0;
     s_list_open = false;
+    s_list_parked_n = 0;
+    s_closed_list_seq = 0;
+    s_closed_list_auth = false;
 
     /* Load cached peers from NVS for fast boot */
     int cached = ml_peer_nvs_load_all(ml->peers, ml->config.max_peers);
@@ -3162,7 +3243,7 @@ void ml_wg_mgr_task(void *arg) {
     if (wait_bits & ML_EVT_SHUTDOWN_REQUEST) {
         ESP_LOGI(TAG, "Shutdown requested before registration, exiting");
         ml_task_exiting(ml);
-        vTaskDelete(NULL);
+        ml_task_delete_self();
         return;  /* Not reached */
     }
 
@@ -3328,10 +3409,12 @@ void ml_wg_mgr_task(void *arg) {
          * was busy. 2026-05-27. Bounded like the first drain, with its own
          * window so the slow periodic work above cannot starve it (#46). */
         budget_start_ms = ml_get_time_ms();
-        for (int n = 0; n < WG_MGR_WG_BURST && WG_MGR_BUDGET_LEFT(WG_MGR_WG_BUDGET_MS) &&
-                        xQueueReceive(ml->wg_rx_queue, &wg_pkt, 0) == pdTRUE; n++) {
+        int wg_n = 0;
+        for (; wg_n < WG_MGR_WG_BURST && WG_MGR_BUDGET_LEFT(WG_MGR_WG_BUDGET_MS) &&
+                        xQueueReceive(ml->wg_rx_queue, &wg_pkt, 0) == pdTRUE; wg_n++) {
             process_wg_packet(ml, &wg_pkt);
         }
+        bool wg_capped = wg_n >= WG_MGR_WG_BURST || !WG_MGR_BUDGET_LEFT(WG_MGR_WG_BUDGET_MS);
 
         /* Throughput-collapse diag: full state snapshot every 10 s. */
         if (now - last_snapshot_ms >= 10000) {
@@ -3350,11 +3433,18 @@ void ml_wg_mgr_task(void *arg) {
             last_snapshot_ms = now;
         }
 
-        /* Yield - 10ms loop rate for minimum packet processing latency.
-         * Each wake is cheap: queue check + event bits check, no crypto.
-         * This sleep is what hands the core to lower-priority tasks; the
-         * budgets above guarantee it is reached every iteration (#46). */
-        vTaskDelay(pdMS_TO_TICKS(10));
+        /* Wait for the next WireGuard packet, at most 10 ms (the old fixed
+         * loop rate, which still paces the periodic work above). A fixed 10 ms
+         * sleep held every received packet for ~12 ms on average, and acks for
+         * uploads ~50 ms, which throttled TCP through the tunnel. If the drains
+         * above stopped on their burst/time budget with packets still queued,
+         * sleep one tick instead: that sleep is what hands the core to
+         * lower-priority tasks, and the budgets guarantee it is reached (#46). */
+        if (wg_capped) {
+            vTaskDelay(1);
+        } else {
+            xQueuePeek(ml->wg_rx_queue, &wg_pkt, pdMS_TO_TICKS(10));
+        }
     }
     #undef WG_MGR_BUDGET_LEFT
 
@@ -3375,5 +3465,5 @@ void ml_wg_mgr_task(void *arg) {
 
     ESP_LOGI(TAG, "WG Manager task exiting");
     ml_task_exiting(ml);
-    vTaskDelete(NULL);
+    ml_task_delete_self();
 }

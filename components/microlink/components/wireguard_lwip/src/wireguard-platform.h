@@ -53,7 +53,13 @@
 #else
 #define WIREGUARD_MAX_PEERS 16
 #endif
+// Allowed IP ranges per peer: its own address, 0.0.0.0/0 for the exit node, and
+// its subnet routes.
+#ifdef CONFIG_ML_PEER_ALLOWED_IPS
+#define WIREGUARD_MAX_SRC_IPS CONFIG_ML_PEER_ALLOWED_IPS
+#else
 #define WIREGUARD_MAX_SRC_IPS 2
+#endif
 
 // Per device limit on accepting (valid) initiation requests - per peer
 #define MAX_INITIATIONS_PER_SECOND	(2)
@@ -81,6 +87,13 @@ void wireguard_tai64n_now(uint8_t *output);
 // wall-clock is ideal; an NVS-persisted per-boot counter is the
 // fallback used by microlink when the clock has not yet synced.
 void wireguard_set_tai64n_base_seconds(uint64_t base_seconds);
+
+// Working memory for the ML-KEM step of the hybrid handshake: blocks of up to
+// about 9 KB, at most 14336 bytes held at a time, 32-byte aligned, released
+// before the handshake function returns. NULL on failure is handled (the
+// handshake attempt is dropped). Prefer external RAM where there is any.
+void *wireguard_scratch_alloc(size_t size);
+void wireguard_scratch_free(void *ptr);
 
 // Is the system under load - i.e. should we generate cookie reply message in response to initiation messages
 bool wireguard_is_under_load();
